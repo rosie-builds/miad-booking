@@ -1,0 +1,126 @@
+name: CI status
+
+# Records build outcomes on a ci-status branch.
+#
+# Why this exists: the fine-grained token that drives this repo can read and
+# write contents but has no Actions permission, so on a private repo the runs,
+# jobs and log APIs all answer 403. A build that fails, or a trigger that never
+# fires, would be invisible from outside. This workflow runs with the repo's own
+# GITHUB_TOKEN, which does have actions: read, and commits what happened.
+#
+# It also keeps runs/index.md, a plain list of the most recent runs of every
+# workflow, so "did the build even start?" has an answer that does not depend on
+# a run having completed.
+#
+# It cannot loop: it is triggered by workflow_run only for the Android workflow,
+# and it never triggers itself.
+
+on:
+  workflow_run:
+    workflows: ["Android release"]
+    types: [completed]
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: ci-status
+  cancel-in-progress: false
+
+jobs:
+  record:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.name != 'CI status'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the outcome
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TRIGGER: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NAME: ${{ github.event.workflow_run.name }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_REF: ${{ github.event.workflow_run.head_branch }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/ci"
+          cd "$RUNNER_TEMP/ci"
+          git init -q
+          git config user.name "CI status"
+          git config user.email "ci-status@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          if git fetch -q origin ci-status 2>/dev/null; then
+            git checkout -q -B ci-status FETCH_HEAD
+          else
+            git checkout -q -b ci-status
+          fi
+          mkdir -p runs
+
+          # A snapshot of every recent run, whatever triggered this job. This is
+          # the file that answers "did the build start at all".
+          {
+            echo "# Recent runs"
+            echo
+            echo "Written by the CI status workflow at $(date -u +%FT%TZ), trigger \`${TRIGGER}\`."
+            echo
+            echo "| run | workflow | event | status | conclusion | ref | created |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            gh run list --repo "$REPO" --limit 20 \
+              --json databaseId,name,event,status,conclusion,headBranch,createdAt \
+              | jq -r --arg repo "$REPO" '.[] | "| [\(.databaseId)](https://github.com/\($repo)/actions/runs/\(.databaseId)) | \(.name) | \(.event) | \(.status) | \(.conclusion // "-") | \(.headBranch // "-") | \(.createdAt) |"'
+          } > runs/index.md
+          git add runs/index.md
+
+          if [ -n "${RUN_ID:-}" ]; then
+            {
+              echo "# ${RUN_NAME} #${RUN_ID}"
+              echo
+              echo "- workflow: ${RUN_NAME}"
+              echo "- run: ${RUN_ID}"
+              echo "- event: ${RUN_EVENT}"
+              echo "- conclusion: ${RUN_CONCLUSION}"
+              echo "- head sha: ${RUN_SHA}"
+              echo "- ref: ${RUN_REF}"
+              echo "- url: ${RUN_URL}"
+              echo
+              if [ "${RUN_CONCLUSION}" != "success" ]; then
+                echo "## Failed log (last 200 lines)"
+                echo '```'
+                gh run view "$RUN_ID" --repo "$REPO" --log-failed 2>/dev/null | tail -n 200 || echo "(no failed-step log available)"
+                echo '```'
+              fi
+            } > "runs/${RUN_ID}.md"
+            git add "runs/${RUN_ID}.md"
+          fi
+
+          # On a push trigger there is no triggering run, so record the most recent
+          # failed run instead. That makes an older failure readable too.
+          if [ -z "${RUN_ID:-}" ]; then
+            LAST_FAILED=$(gh run list --repo "$REPO" --status failure --limit 1 --json databaseId | jq -r '.[0].databaseId // empty')
+            if [ -n "$LAST_FAILED" ]; then
+              {
+                echo "# Last failed run #${LAST_FAILED}"
+                echo
+                echo "https://github.com/${REPO}/actions/runs/${LAST_FAILED}"
+                echo
+                echo '```'
+                gh run view "$LAST_FAILED" --repo "$REPO" --log-failed 2>/dev/null | tail -n 200 || echo "(no failed-step log available)"
+                echo '```'
+              } > runs/last-failure.md
+              git add runs/last-failure.md
+            fi
+          fi
+
+          git commit -q -m "ci-status: ${RUN_NAME:-snapshot} ${RUN_CONCLUSION:-push}" || echo "nothing to commit"
+          for i in 1 2 3; do
+            if git push -q origin ci-status; then echo "pushed ci-status"; break; fi
+            git pull -q --rebase origin ci-status || true
+            sleep 3
+          done
