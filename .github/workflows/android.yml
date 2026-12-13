@@ -69,7 +69,9 @@ jobs:
           ls -l android/key.properties android/app/miad-release.jks
 
       - name: Build signed arm64 release APK
-        run: flutter build apk --release --split-per-abi
+        # arm64 only: the release ships one arm64 APK, so building the other
+        # ABIs would just cost runner minutes and memory.
+        run: flutter build apk --release --split-per-abi --target-platform android-arm64
 
       - name: Upload run artifact
         uses: actions/upload-artifact@v4
